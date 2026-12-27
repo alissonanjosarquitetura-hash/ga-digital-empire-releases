@@ -1,0 +1,168 @@
+name: Vendor Valkey (Windows)
+
+# Compila o Valkey para Windows e publica o zip como release deste repositório; o
+# `vendor/manifest.json` do GA aponta para ele. Roda no repositório público de lançamentos
+# (ga-digital-empire-releases), onde o token embutido do GitHub já pode publicar: nenhuma
+# chave pessoal é necessária. A cópia-fonte fica em infrastructure/vendor/ no repositório do GA.
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Substituir o asset já publicado (muda o sha256 do manifesto)
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vendor-valkey.yml']
+
+permissions:
+  contents: write
+
+env:
+  VALKEY_VERSION: '9.2.2'
+  ASSET: valkey-9.2.2-win-x64.zip
+  RELEASE_TAG: vendor-valkey-9.2.2-win-x64
+  RELEASES_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      # Ambiente MSYS (e não MINGW/UCRT): o Valkey precisa da camada POSIX (fork etc.).
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: false
+          install: gcc git make pkgconf zip
+
+      - name: Compilar
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          # Clone feito pelo git do MSYS2: sem conversão de fim de linha, que quebraria os scripts.
+          git clone --depth 1 --branch "$VALKEY_VERSION" https://github.com/valkey-io/valkey.git /tmp/valkey
+          # O `Dl_info` só é declarado com extensões GNU, que o código pede apenas no Linux.
+          sed -i 's/__GNU_VISIBLE/1/' /usr/include/dlfcn.h
+          # Num clone novo não há o que limpar, e o `distclean` do upstream tenta carregar o googletest.
+          sed -i 's/^persist-settings: distclean$/persist-settings:/' /tmp/valkey/src/Makefile
+          # Só o que vai no zip (sem benchmark nem testes). CFLAGS pelo ambiente, para as
+          # dependências manterem as próprias opções; _GNU_SOURCE declara `asprintf` e afins.
+          # Sem epoll nem kqueue aqui, o Valkey usa select(): o servidor não sobe se
+          # maxclients + 128 >= FD_SETSIZE (1024 por padrão no Cygwin, que aceita redefinir).
+          CFLAGS='-D_GNU_SOURCE -DFD_SETSIZE=4096' make -C /tmp/valkey/src -j"$(nproc)" BUILD_TLS=no valkey-server valkey-cli
+
+      - name: Juntar binários, DLLs e licenças
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          stage=/tmp/stage
+          mkdir -p "$stage/licenses/valkey"
+          cp /tmp/valkey/src/valkey-server.exe /tmp/valkey/src/valkey-cli.exe "$stage/"
+
+          deps="$(ldd "$stage/valkey-server.exe" "$stage/valkey-cli.exe")"
+          echo "$deps"
+          if grep -q 'not found' <<<"$deps"; then
+            echo "::error::DLL não encontrada"
+            exit 1
+          fi
+          dlls="$(awk '$3 ~ /^\/usr\/bin\// { print $3 }' <<<"$deps" | sort -u)"
+          [ -n "$dlls" ] || { echo "::error::ldd não listou nenhuma DLL do MSYS2"; exit 1; }
+
+          for dll in $dlls; do
+            cp "$dll" "$stage/"
+          done
+
+          # Licença de cada pacote dono de uma DLL copiada; sem ela, o zip não sai.
+          for pkg in $(for dll in $dlls; do pacman -Qqo "$dll"; done | sort -u); do
+            mkdir -p "$stage/licenses/$pkg"
+            files="$(pacman -Qlq "$pkg" | grep -Ei '(licen[cs]e|copying)' | grep -v '/$' || true)"
+            [ -n "$files" ] || { echo "::error::sem texto de licença para o pacote $pkg"; exit 1; }
+            for file in $files; do
+              cp "$file" "$stage/licenses/$pkg/"
+            done
+            # Versão exata, para achar o fonte correspondente (github.com/msys2/MSYS2-packages).
+            pacman -Q "$pkg" >>"$stage/licenses/pacotes-msys2.txt"
+          done
+
+          cp /tmp/valkey/COPYING "$stage/licenses/valkey/"
+          # Bibliotecas de terceiros ligadas estaticamente.
+          for file in /tmp/valkey/deps/lua/COPYRIGHT /tmp/valkey/deps/libvalkey/COPYING; do
+            if [ -f "$file" ]; then
+              cp "$file" "$stage/licenses/valkey/$(basename "$(dirname "$file")")-$(basename "$file")"
+            fi
+          done
+
+          (cd "$stage" && zip -r -9 "$(cygpath -u "$GITHUB_WORKSPACE")/$ASSET" .)
+
+      # PowerShell e PATH só do Windows: testa o zip como no computador do cliente, sem MSYS2.
+      - name: Testar o zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $dir = Join-Path $env:RUNNER_TEMP 'valkey-smoke'
+          Expand-Archive -Path $env:ASSET -DestinationPath $dir
+
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
+
+          function Invoke-Cli {
+            $out = (& "$dir\valkey-cli.exe" -e -p $port @args | Out-String).Trim()
+            Write-Host "> $args`n$out"
+            if ($LASTEXITCODE -ne 0) { throw "valkey-cli $args saiu com $LASTEXITCODE" }
+            $out
+          }
+          function Assert-Match($actual, $pattern) {
+            if ($actual -notmatch $pattern) { throw "esperado '$pattern', veio '$actual'" }
+          }
+
+          # maxclients baixo, como o GA configura o servidor no computador do cliente.
+          $server = Start-Process "$dir\valkey-server.exe" -WorkingDirectory $dir -PassThru -NoNewWindow `
+            -ArgumentList "--bind 127.0.0.1 --port $port --save `"`" --appendonly no --maxclients 256"
+          try {
+            $up = $false
+            foreach ($try in 1..30) {
+              if ((& "$dir\valkey-cli.exe" -p $port ping 2>$null) -eq 'PONG') { $up = $true; break }
+              if ($server.HasExited) { throw "valkey-server saiu com $($server.ExitCode)" }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $up) { throw 'valkey-server não respondeu ao PING' }
+
+            Assert-Match (Invoke-Cli ping) '^PONG$'
+            Assert-Match (Invoke-Cli info server) "valkey_version:$([regex]::Escape($env:VALKEY_VERSION))"
+            # ID explícito: o runtime MSYS2 expandiria um `*` solto como nome de arquivo.
+            Assert-Match (Invoke-Cli xadd s 1-1 campo valor) '^1-1$'
+            Assert-Match (Invoke-Cli xread count 1 streams s 0) 'valor'
+            Assert-Match (Invoke-Cli eval "return redis.call('incrby', KEYS[1], ARGV[1])" 1 contador 41) '^41$'
+          }
+          finally {
+            if (-not $server.HasExited) { Stop-Process -Id $server.Id -Force }
+          }
+
+      - name: Publicar como release deste repositório
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          hash() { sha256sum "$1" | cut -d' ' -f1; }
+          if assets="$(gh release view "$RELEASE_TAG" --repo "$RELEASES_REPO" --json assets --jq '.assets[].name')"; then
+            # O manifesto fixa o hash: um asset publicado só é trocado com `force`.
+            if [ "$FORCE" != true ] && grep -qxF "$ASSET" <<<"$assets"; then
+              gh release download "$RELEASE_TAG" --repo "$RELEASES_REPO" --pattern "$ASSET" --dir "$RUNNER_TEMP/publicado"
+              echo "::notice::$ASSET já publicado, nada foi substituído. sha256: $(hash "$RUNNER_TEMP/publicado/$ASSET")"
+              exit 0
+            fi
+            gh release upload "$RELEASE_TAG" "$ASSET" --repo "$RELEASES_REPO" --clobber
+          else
+            # `--latest=false`: a "última versão" do repositório é a do instalador, não esta.
+            gh release create "$RELEASE_TAG" "$ASSET" --repo "$RELEASES_REPO" --latest=false \
+              --title "Valkey $VALKEY_VERSION para Windows x64" \
+              --notes "Binário usado pelo instalador do GA. Fonte: https://github.com/valkey-io/valkey/tree/$VALKEY_VERSION. Licenças dentro do zip, em licenses/."
+          fi
+          echo "sha256: $(hash "$ASSET")"
